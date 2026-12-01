@@ -14,6 +14,13 @@ int main(){
  staged_data[69999]=0;assert(staged.staged.back()->back()==71);
  FILE*f=tmpfile();assert(f);State s{"Mario",{1,3,7},{{4,"event"}}};
  checkpoint::Archive out(f,false);out.io(s);assert(out.ok);auto hash=out.hash, size=out.bytes;
+ checkpoint::Archive sizing(nullptr,false);sizing.storage_only=true;sizing.io(s);
+ assert(sizing.ok && sizing.bytes==size && sizing.staged.empty());
+ sizing.payload_limit=size;sizing.raw(nullptr,1);assert(!sizing.ok);
+ FILE*sf=tmpfile();assert(sf);
+ checkpoint::Archive streamed(sf,false);streamed.storage_only=true;streamed.io(s);
+ assert(streamed.ok && streamed.bytes==size && streamed.hash==hash && streamed.staged.empty());
+ fclose(sf);
  rewind(f);State restored;checkpoint::Archive in(f,true);in.io(restored);
  assert(in.ok&&in.hash==hash&&in.bytes==size&&restored.name==s.name&&restored.q==s.q&&restored.m==s.m);
  rewind(f);checkpoint::Archive truncated(f,true);std::array<char,512> too_big{};truncated.raw(too_big.data(),too_big.size());assert(!truncated.ok);

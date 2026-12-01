@@ -21,8 +21,10 @@ namespace checkpoint {
 struct Archive {
     FILE *file;
     std::vector<std::shared_ptr<std::vector<u8>>> staged;
-    bool buffering() const { return !file && !reading; }
+    bool buffering() const { return !file && !reading && !storage_only; }
+    bool sizing() const { return !file && !reading && storage_only; }
     bool reading, ok = true;
+    bool storage_only = false;
     const char *error = nullptr;
     uint64_t bytes = 0, hash = 14695981039346656037ull;
     static constexpr uint64_t limit = 256ull << 20;
@@ -34,6 +36,7 @@ struct Archive {
     void raw(void *p, size_t n) {
         if (!ok) return;
         if (bytes > payload_limit || n > payload_limit - bytes) { fail("state exceeds size limit"); return; }
+        if (sizing()) { bytes += n; return; }
         if (buffering()) {
             // Immutable chunks are shared with RAM restore callbacks.
             if (bytes+n > (160u<<20)) { fail("background snapshot memory budget exceeded"); return; }

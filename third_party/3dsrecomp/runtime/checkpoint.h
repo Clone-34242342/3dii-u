@@ -56,6 +56,11 @@ struct Image {
     template<class T> void take(T &value) {
         if (!ok) return;
         if (archive) {
+            if (archive->storage_only) {
+                archive->io(value);
+                if (!archive->ok) ok = false;
+                return;
+            }
             auto saved = std::make_shared<T>(value);
             archive->io(*saved);
             if (!archive->ok) { ok = false; return; }
@@ -102,6 +107,7 @@ struct Image {
         if (archive && !archive->reading) {
             archive->raw(ptr, size);
             if (!archive->ok) { ok = false; return; }
+            if (archive->storage_only) return;
         }
         // Small bounded allocations avoid requiring a single large free heap
         // extent after gameplay has fragmented MEM2.

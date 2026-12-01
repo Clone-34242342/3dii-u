@@ -9,12 +9,13 @@
 #ifdef __WIIU__
 #include <coreinit/memexpheap.h>
 #include <coreinit/thread.h>
+#include <sys/stat.h>
 #endif
 #include "kernel.h"
 #include "loader.h"
 #include "gpu/pica.h"
 
-namespace wiiu { const std::string &data_dir(); void save_flush(bool); int flush_checkpoint_storage(); void show_state_loading(bool); bool ensure_save_capacity(const std::string &,u64); }
+namespace wiiu { const std::string &data_dir(); const std::string &save_account_dir(); void save_flush(bool); int flush_checkpoint_storage(); void show_state_loading(bool); bool ensure_save_capacity(const std::string &,u64); }
 
 namespace kernel {
 #ifdef __WIIU__
@@ -103,6 +104,25 @@ static std::string state_path() {
     return g_save_base+"/checkpoint.bin";
 #endif
 }
+#ifdef __WIIU__
+static constexpr char state_sd_root[] = "fs:/vol/external01/3dii-u";
+static std::string sd_state_path() {
+    const auto &account = wiiu::save_account_dir();
+    if (account.empty()) return {};
+    char name[64];
+    snprintf(name, sizeof name, "/checkpoint-%016llx-%s.bin",
+             (unsigned long long)g_game.program_id, account.c_str() + account.rfind('/') + 1);
+    return std::string(state_sd_root) + name;
+}
+#endif
+static std::string stored_state_path() {
+#ifdef __WIIU__
+    const auto sd = sd_state_path();
+    struct stat info{};
+    if (!sd.empty() && stat(sd.c_str(), &info) == 0) return sd;
+#endif
+    return state_path();
+}
 struct DiskHeader {
     char magic[8];
     u32 version, endian;
@@ -119,7 +139,7 @@ void initialize_persistent() {
     initial_code_hash=state_hash(gptr(g_game.text_addr),g_game.text_size);
     initial_code_hash=state_hash(gptr(g_game.ro_addr),g_game.ro_size,initial_code_hash);
     initial_code_hash=state_hash(gptr(g_game.data_addr),g_game.data_size,initial_code_hash);
-    FILE *f=fopen(state_path().c_str(),"rb");
+    FILE *f=fopen(stored_state_path().c_str(),"rb");
     disk_available.store(f!=nullptr,std::memory_order_release);
     if(f)fclose(f);
 }
@@ -221,9 +241,72 @@ static std::unique_ptr<Image> save_persistent() {
     });
     return im;
 }
+#ifdef __WIIU__
+static bool save_persistent_streamed() {
+    wiiu::save_flush(true);
+    auto path = stored_state_path();
+    auto header = state_header();
+    Archive sizing(nullptr, false);
+    sizing.storage_only = true;
+    {
+        Image image;
+        image.archive = &sizing;
+        const bool measured = persistent_capture(image);
+        detach_archive(image);
+        if (!measured) return false;
+    }
+    bool on_sd = path.starts_with(state_sd_root);
+    remove((path + ".new").c_str());
+    if (!on_sd && !wiiu::ensure_save_capacity(path + ".new", sizeof header + sizing.bytes)) {
+        path = sd_state_path();
+        if (path.empty() || (mkdir(state_sd_root, 0777) != 0 && errno != EEXIST)) {
+            LOG("[state-file] native quota too small and SD fallback unavailable (errno %d)\n", errno);
+            return false;
+        }
+        on_sd = true;
+        LOG("[state-file] native quota too small; writing checkpoint to SD\n");
+    }
+    const auto temporary = path + ".new", backup = path + ".bak";
+    FILE *file = fopen(temporary.c_str(), "wb");
+    if (!file) { LOG("[state-file] cannot open temporary checkpoint: %d\n", errno); return false; }
+    setvbuf(file, nullptr, _IOFBF, 256u << 10);
+    bool ok = fwrite(&header, 1, sizeof header, file) == sizeof header;
+    Image image;
+    Archive stream(file, false);
+    stream.storage_only = true;
+    stream.payload_limit = sizing.bytes;
+    image.archive = &stream;
+    if (ok) ok = persistent_capture(image) && stream.bytes == sizing.bytes;
+    detach_archive(image);
+    header.size = stream.bytes;
+    header.checksum = stream.hash;
+    if (ok) ok = !fseek(file, 0, SEEK_SET) &&
+                 fwrite(&header, 1, sizeof header, file) == sizeof header && !fflush(file);
+    if (fclose(file)) ok = false;
+    if (ok) {
+        remove(backup.c_str());
+        const bool previous = rename(path.c_str(), backup.c_str()) == 0;
+        ok = rename(temporary.c_str(), path.c_str()) == 0 && (on_sd || wiiu::flush_checkpoint_storage() >= 0);
+        if (!ok && previous) {
+            remove(path.c_str());
+            rename(backup.c_str(), path.c_str());
+            if (!on_sd) wiiu::flush_checkpoint_storage();
+        }
+    }
+    if (!ok) {
+        remove(temporary.c_str());
+        LOG("[state-file] direct storage save failed after %llu bytes: %s\n",
+            (unsigned long long)stream.bytes, stream.error ? stream.error : "capture or storage error");
+    } else {
+        LOG("[state-file] direct storage save complete: %llu bytes\n", (unsigned long long)header.size);
+    }
+    return ok;
+}
+#endif
+
 static std::unique_ptr<Image> load_persistent() {
     const auto started=std::chrono::steady_clock::now();
-    FILE *f=fopen(state_path().c_str(),"rb");
+    FILE *f=fopen(stored_state_path().c_str(),"rb");
     if(!f){LOG("[state-file] no persistent state\n");return {};}
     setvbuf(f,nullptr,_IOFBF,256u<<10);
     DiskHeader h{}, expected=state_header();
@@ -249,6 +332,7 @@ const char *result_message() {
     case 2: return "SESSION STATE LOADED";
     case 4: return disk_result.load()==1 ? "STATE SAVED TO STORAGE AND RAM" : "STATE CAPTURED IN RAM";
     case 5: return "STATE LOADED FROM FILE";
+    case 6: return "STATE SAVED TO STORAGE";
     case 0x80000006: return "STATE FILE FAILED: SEE DIAGNOSTIC LOG";
     case 0x80000002: return "SAVE FAILED: UNSUPPORTED SERVICE OR APPLET";
     case 0x80000003: return "LOAD REFUSED: EMPTY SLOT OR CHANGED SAVE/RESOURCES";
@@ -340,10 +424,19 @@ void pump() {
 #endif
     if (command == 4) {
         slot.reset();slot_available.store(false,std::memory_order_release);g_3dii_state_bytes=0;
+#ifdef __WIIU__
+        disk_result.store(0, std::memory_order_release);
+        disk_writing.store(true, std::memory_order_release);
+        const bool saved = save_persistent_streamed();
+        disk_writing.store(false, std::memory_order_release);
+        if (saved) disk_available.store(true, std::memory_order_release);
+        g_3dii_state_status = saved ? 6 : 0x80000006;
+#else
         slot=save_persistent();
         slot_available.store(bool(slot),std::memory_order_release);
         g_3dii_state_status=slot ? 4 : 0x80000006;
         if(slot)g_3dii_state_bytes=slot->bytes;
+#endif
     } else if (command == 1) {
         disk_result=0;
         // One physical RAM slot. Keeping the old 153 MiB image while building
@@ -371,8 +464,9 @@ void pump() {
             OSReport("[state] save rejected: %s; slot empty, game continues\n", candidate->ok ? "unsupported kernel/service or active applet" : "checkpoint memory budget/allocation exhausted");
         }
     } else if (command == 2 || command == 5) {
+        const bool read_file = !slot || command == 5;
         bool from_file=false;
-        if (!slot || command==5) {
+        if (read_file) {
             slot.reset();slot_available.store(false,std::memory_order_release);g_3dii_state_bytes=0;
             slot=load_persistent();from_file=bool(slot);
             slot_available.store(bool(slot),std::memory_order_release);
@@ -396,6 +490,13 @@ void pump() {
             audio::checkpoint_clear_output();
             g_3dii_state_status = from_file ? 5 : 2;
             OSReport("[state] LOADED session checkpoint: %u bytes\n", g_3dii_state_bytes);
+            LOG("[state-file] %s checkpoint applied\n", from_file ? "persistent" : "RAM");
+        }
+        if (read_file) {
+            // A disk restore installs the uploaded surfaces once. Read the file
+            // again on the next load instead of reusing mutable GPU resources.
+            slot.reset();
+            slot_available.store(false, std::memory_order_release);
         }
     }
     check_shared_heap("after checkpoint operation");

@@ -3104,6 +3104,12 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
     }
     const u64 key = d.gs ? gsx_key(d) : vk.key;
     gpu_fallback_key=key;
+    // Pokémon X's battle terrain disappears on hardware with this native vertex variant.
+    // Keep GX2 rasterization and pixel shading, but compute these vertices on the CPU.
+    if (!d.gs && g_game.program_id == 0x0004000000055D00ULL && key == 0x8ba29cd7cdaa610eULL) {
+        gpu_fallback_why = GPUF_FORCED;
+        return false;
+    }
     auto it = vs_table.find(key);
     if (d.gs && (it == vs_table.end() || it->second.index == MISSED)) {gpu_fallback_why=GPUF_MISSING_GS;return false;}  // (gx2_gsx_ready has logged the miss)
     if (it == vs_table.end()) {
@@ -5117,6 +5123,9 @@ bool get_display_image_for(u32, u32, u32, const u32 **, int *, int *) { return f
 
 #ifdef RECOMP_RESUMABLE
 bool gx2_checkpoint(checkpoint::Image &im);
+using StatePixelChunks = decltype(checkpoint::Archive::staged);
+using StateSurfaceChunks = std::vector<StatePixelChunks>;
+static bool gx2_capture_session(checkpoint::Image &im, const StateSurfaceChunks *staged);
 static void release_state_surface(Surface &s) {
     if (!s.shared_depth && s.image()) {
         if (!s.mem1) free(s.image()); else if (GfxHeapFreeMEM1) GfxHeapFreeMEM1(s.image());
@@ -5169,6 +5178,7 @@ static bool gx2_persist(checkpoint::Image &im) {
     u32 count = a.reading ? 0 : (u32)surfaces.size(); a.io(count);
     if (count > 256) { a.fail("too many saved GPU surfaces"); return false; }
     auto targets = std::make_shared<PersistentTargets>();
+    StateSurfaceChunks staged_surfaces(count);
     for (u32 i=0; a.ok && i<count; ++i) {
         auto fresh = std::make_unique<Surface>();
         Surface *p = a.reading ? fresh.get() : surfaces[i].get();
@@ -5188,33 +5198,35 @@ static bool gx2_persist(checkpoint::Image &im) {
         GX2CalcSurfaceSizeAndAlignment(&linear);
         u32 size = linear.imageSize; a.io(size);
         if (!a.ok || size != linear.imageSize || size>64u<<20) { a.fail("invalid saved GPU image size"); return false; }
-        if (!a.reading) {
+        if (a.sizing()) {
+            a.raw(nullptr, size);
+        } else if (!a.reading) {
             linear.image = memalign(linear.alignment,size);
             if (!linear.image) { a.fail("cannot stage saved GPU image"); return false; }
             DCInvalidateRange(linear.image,size);
             GX2CopySurface(p->depth ? &p->db.surface : &p->cb.surface,0,0,&linear,0,0);
             restore_context(); draw_done(); DCInvalidateRange(linear.image,size);
-            a.raw(linear.image,size); free(linear.image); linear.image=nullptr;
+            const size_t first_chunk = a.staged.size();
+            a.raw(linear.image,size);
+            free(linear.image);
+            linear.image=nullptr;
+            if (a.ok && a.buffering())
+                staged_surfaces[i].assign(a.staged.begin() + first_chunk, a.staged.end());
         } else {
-            auto pixels = im.copy_bytes(nullptr,size);
-            if (!pixels) return false;
-            a.raw(pixels->data,size);
+            // These GX2 surfaces are private until the restore commits. Upload
+            // directly into them and release the temporary CPU image immediately.
+            linear.image = memalign(linear.alignment, size);
+            if (!linear.image) { a.fail("cannot stage restored GPU image"); return false; }
+            a.raw(linear.image, size);
+            if (a.ok) {
+                DCFlushRange(linear.image, size);
+                GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, linear.image, size);
+                GX2CopySurface(&linear, 0, 0, p->depth ? &p->db.surface : &p->cb.surface, 0, 0);
+                restore_context(); draw_done();
+            }
+            free(linear.image);
             if (!a.ok) return false;
             auto metadata = std::make_shared<Surface>(*p);
-            auto upload = [p, linear, pixels, metadata] {
-                // Ownership fields describe the freshly allocated resource, not the old process.
-                const u32 pins = p->checkpoint_pins;
-                *p = *metadata; p->checkpoint_pins = pins;
-                GX2Surface from = linear;
-                from.image = memalign(from.alignment,from.imageSize);
-                if (!from.image) FATAL("no memory for restored GPU upload\n");
-                memcpy(from.image,pixels->data,from.imageSize); DCFlushRange(from.image,from.imageSize);
-                GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,from.image,from.imageSize);
-                GX2CopySurface(&from,0,0,p->depth ? &p->db.surface : &p->cb.surface,0,0);
-                restore_context(); draw_done(); free(from.image);
-            };
-            upload(); // Allocate/upload before any guest state is changed.
-            im.restore.push_back(upload);
             ++p->checkpoint_pins;
             auto pin = std::shared_ptr<Surface>(p,[targets](Surface *surface) { --surface->checkpoint_pins; });
             im.validate.push_back([pin, p, targets, metadata] {
@@ -5270,21 +5282,24 @@ static bool gx2_persist(checkpoint::Image &im) {
         });
     }
     if (!a.ok) return false;
-    if (!a.reading) {
+    if (!a.reading && !a.storage_only) {
         auto *stream=im.archive;im.archive=nullptr;
-        const bool result=gx2_checkpoint(im);im.archive=stream;
+        const bool result=gx2_capture_session(im, a.buffering() ? &staged_surfaces : nullptr);im.archive=stream;
         return result;
     }
     return im.ok;
 }
 
 bool gx2_checkpoint(checkpoint::Image &im) {
-    if (im.archive) return gx2_persist(im);
+    return im.archive ? gx2_persist(im) : gx2_capture_session(im, nullptr);
+}
+
+static bool gx2_capture_session(checkpoint::Image &im, const StateSurfaceChunks *staged) {
     gx2_flush_cpu_batch();
     GX2DrawDone();
     std::set<Surface *> saved_targets;
-    for (auto &surface : surfaces) {
-        Surface *p = surface.get();
+    for (size_t i = 0; i < surfaces.size(); ++i) {
+        Surface *p = surfaces[i].get();
         saved_targets.insert(p);
         const void *image = p->image();
         const u32 bytes = p->image_size();
@@ -5312,20 +5327,41 @@ bool gx2_checkpoint(checkpoint::Image &im) {
             staging.image = nullptr;
             staging.mipmaps = nullptr;
             GX2CalcSurfaceSizeAndAlignment(&staging);
-            staging.image = memalign(staging.alignment, staging.imageSize);
-            if (!staging.image) return false;
-            DCInvalidateRange(staging.image, staging.imageSize);
-            GX2CopySurface(p->depth ? &p->db.surface : &p->cb.surface, 0, 0, &staging, 0, 0);
-            restore_context(); draw_done();
-            DCInvalidateRange(staging.image, staging.imageSize);
-            auto pixels = im.copy_bytes(staging.image, staging.imageSize);
-            free(staging.image); staging.image = nullptr;
-            if (!pixels) return false;
-            im.restore.push_back([p, staging, pixels] {
+            StatePixelChunks chunks;
+            std::shared_ptr<checkpoint::Image::Bytes> pixels;
+            if (staged) {
+                chunks = (*staged)[i];
+                size_t size = 0;
+                for (const auto &chunk : chunks) size += chunk->size();
+                if (size != staging.imageSize || im.bytes > im.max_bytes || size > im.max_bytes - im.bytes) {
+                    LOG("[state] staged GPU image size or checkpoint budget invalid\n");
+                    return false;
+                }
+                im.bytes += size;
+            } else {
+                staging.image = memalign(staging.alignment, staging.imageSize);
+                if (!staging.image) return false;
+                DCInvalidateRange(staging.image, staging.imageSize);
+                GX2CopySurface(p->depth ? &p->db.surface : &p->cb.surface, 0, 0, &staging, 0, 0);
+                restore_context(); draw_done();
+                DCInvalidateRange(staging.image, staging.imageSize);
+                pixels = im.copy_bytes(staging.image, staging.imageSize);
+                free(staging.image); staging.image = nullptr;
+                if (!pixels) return false;
+            }
+            im.restore.push_back([p, staging, pixels, chunks = std::move(chunks)] {
                 GX2Surface upload = staging;
                 upload.image = memalign(upload.alignment, upload.imageSize);
                 if (!upload.image) FATAL("no memory for checkpoint GPU upload\n");
-                memcpy(upload.image, pixels->data, upload.imageSize);
+                if (pixels) {
+                    memcpy(upload.image, pixels->data, upload.imageSize);
+                } else {
+                    auto *out = static_cast<u8 *>(upload.image);
+                    for (const auto &chunk : chunks) {
+                        memcpy(out, chunk->data(), chunk->size());
+                        out += chunk->size();
+                    }
+                }
                 DCFlushRange(upload.image, upload.imageSize);
                 GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, upload.image, upload.imageSize);
                 GX2CopySurface(&upload, 0, 0, p->depth ? &p->db.surface : &p->cb.surface, 0, 0);
